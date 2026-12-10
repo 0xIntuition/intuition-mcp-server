@@ -9,6 +9,7 @@ import {
   ListToolsRequestSchema,
   CallToolRequest,
   CallToolResult,
+  isInitializeRequest,
 } from '@modelcontextprotocol/sdk/types.js';
 import { zodToJsonSchema } from 'zod-to-json-schema';
 import { performance } from 'perf_hooks';
@@ -77,15 +78,10 @@ const TOOLS = [
 // Simple session tracking (from working portal)
 interface Transport {
   transport: StreamableHTTPServerTransport;
+  server: Server;
   lastActivity: number;
   createdAt: number;
 }
-
-// Transport configuration (from working portal)
-const TRANSPORT_TIMEOUT = 30000; // 30 seconds
-const MAX_RETRIES = 3;
-const RETRY_DELAY_MS = 1000; // Start with 1 second
-const MAX_RETRY_DELAY_MS = 5000; // Cap at 5 seconds
 
 // Session configuration (from working portal)
 const SESSION_TIMEOUT = 5 * 60 * 1000; // 5 minutes
@@ -109,48 +105,20 @@ setInterval(() => {
           isInactive ? 'inactive' : 'expired'
         } session: ${sessionId}`
       );
-      try {
-        await session.transport.close();
-      } catch (error) {
-        debug('Error closing transport:', error);
-      } finally {
-        delete transports[sessionId];
-      }
+      await closeSession(sessionId);
     }
   });
 }, SESSION_CLEANUP_INTERVAL);
 
-// Helper function to handle transport errors (from working portal)
-async function handleTransportError(
-  transport: StreamableHTTPServerTransport,
-  error: any
-): Promise<void> {
-  debug('Transport error:', error);
-
-  let retryCount = 0;
-  while (retryCount < MAX_RETRIES) {
-    try {
-      debug(
-        `Attempting to reconnect (attempt ${retryCount + 1}/${MAX_RETRIES})...`
-      );
-      await server.connect(transport);
-      debug('Successfully reconnected transport');
-      return;
-    } catch (retryError) {
-      debug(`Reconnection attempt ${retryCount + 1} failed:`, retryError);
-      retryCount++;
-
-      if (retryCount < MAX_RETRIES) {
-        const delay = Math.min(
-          RETRY_DELAY_MS * Math.pow(2, retryCount),
-          MAX_RETRY_DELAY_MS
-        );
-        await new Promise((resolve) => setTimeout(resolve, delay));
-      }
-    }
+// Close a session's transport and its own Server, and forget it.
+async function closeSession(sessionId: string): Promise<void> {
+  const session = transports[sessionId];
+  if (!session) {
+    return;
   }
-
-  throw new Error('Failed to reconnect transport after maximum retry attempts');
+  delete transports[sessionId];
+  await closeQuietly(session.transport);
+  await closeQuietly(session.server);
 }
 
 // Request tracing middleware (from working portal)
@@ -180,125 +148,144 @@ const SERVER_CONFIG = {
   version: '0.7.0',
 } as const;
 
-const server = new Server(SERVER_CONFIG, {
-  capabilities: {
-    tools: {},
-  },
-});
+// One Server per connection. A Server can be connected to only one transport
+// at a time: sharing one across sessions made every new session fail with
+// "Already connected to a transport" while any other session was open, and a
+// single malformed initialize left it attached to an orphan transport until
+// the process restarted.
+function createServer(): Server {
+  const server = new Server(SERVER_CONFIG, {
+    capabilities: {
+      tools: {},
+    },
+  });
+  registerHandlers(server);
+  return server;
+}
 
-// Set up request handlers
-server.setRequestHandler(ListToolsRequestSchema, async () => {
-  return {
-    tools: TOOLS.map((tool) => ({
-      name: tool.name,
-      description: tool.description,
-      inputSchema: tool.inputSchema,
-    })),
-  };
-});
-
-server.setRequestHandler(
-  CallToolRequestSchema,
-  async (request: CallToolRequest) => {
-    const startTime = performance.now();
-    console.log(
-      `[Tool Call Start] Tool: ${request.params.name} Args:`,
-      JSON.stringify(request.params.arguments, null, 2)
-    );
-
-    try {
-      let result: CallToolResult;
-
-      switch (request.params.name) {
-        case 'search_atoms': {
-          const args = atomSearchOperation.parameters.parse(
-            request.params.arguments
-          );
-          result = await atomSearchOperation.execute(args);
-          break;
-        }
-        case 'get_account_info': {
-          const args = getAccountInfoOperation.parameters.parse(
-            request.params.arguments
-          );
-          result = await getAccountInfoOperation.execute(args);
-          break;
-        }
-        case 'search_lists': {
-          const args = searchListsOperation.parameters.parse(
-            request.params.arguments
-          );
-          result = await searchListsOperation.execute(args);
-          break;
-        }
-        case 'get_following': {
-          const args = getFollowingOperation.parameters.parse(
-            request.params.arguments
-          );
-          result = await getFollowingOperation.execute(args);
-          break;
-        }
-        case 'get_followers': {
-          const args = getFollowersOperation.parameters.parse(
-            request.params.arguments
-          );
-          result = await getFollowersOperation.execute(args);
-          break;
-        }
-        case 'search_account_ids': {
-          const args = searchAccountIdsOperation.parameters.parse(
-            request.params.arguments
-          );
-          result = await searchAccountIdsOperation.execute(args);
-          break;
-        }
-        default:
-          throw new Error(`Unknown tool: ${request.params.name}`);
-      }
-
-      const duration = performance.now() - startTime;
-      console.log(
-        `[Tool Call Success] Tool: ${
-          request.params.name
-        } Duration: ${duration.toFixed(2)}ms`
-      );
-
-      // CRITICAL FIX: Return the actual tool result, not a wrapper
-      // The individual operations already return properly formatted CallToolResult
-      return result;
-    } catch (error) {
-      const duration = performance.now() - startTime;
-      console.error(
-        `[Tool Call Error] Tool: ${
-          request.params.name
-        } Duration: ${duration.toFixed(2)}ms`
-      );
-      console.error('Error details:', error);
-      console.error(
-        'Error stack:',
-        error instanceof Error ? error.stack : 'No stack trace'
-      );
-
-      // Return a properly formatted error response
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: `Error executing ${request.params.name}: ${
-              error instanceof Error ? error.message : String(error)
-            }`,
-          },
-        ],
-        isError: true,
-      };
-    }
+async function closeQuietly(target: { close(): Promise<void> }) {
+  try {
+    await target.close();
+  } catch (error) {
+    debug('Error closing:', error);
   }
-);
+}
+
+function registerHandlers(server: Server) {
+  // Set up request handlers
+  server.setRequestHandler(ListToolsRequestSchema, async () => {
+    return {
+      tools: TOOLS.map((tool) => ({
+        name: tool.name,
+        description: tool.description,
+        inputSchema: tool.inputSchema,
+      })),
+    };
+  });
+
+  server.setRequestHandler(
+    CallToolRequestSchema,
+    async (request: CallToolRequest) => {
+      const startTime = performance.now();
+      console.log(
+        `[Tool Call Start] Tool: ${request.params.name} Args:`,
+        JSON.stringify(request.params.arguments, null, 2)
+      );
+
+      try {
+        let result: CallToolResult;
+
+        switch (request.params.name) {
+          case 'search_atoms': {
+            const args = atomSearchOperation.parameters.parse(
+              request.params.arguments
+            );
+            result = await atomSearchOperation.execute(args);
+            break;
+          }
+          case 'get_account_info': {
+            const args = getAccountInfoOperation.parameters.parse(
+              request.params.arguments
+            );
+            result = await getAccountInfoOperation.execute(args);
+            break;
+          }
+          case 'search_lists': {
+            const args = searchListsOperation.parameters.parse(
+              request.params.arguments
+            );
+            result = await searchListsOperation.execute(args);
+            break;
+          }
+          case 'get_following': {
+            const args = getFollowingOperation.parameters.parse(
+              request.params.arguments
+            );
+            result = await getFollowingOperation.execute(args);
+            break;
+          }
+          case 'get_followers': {
+            const args = getFollowersOperation.parameters.parse(
+              request.params.arguments
+            );
+            result = await getFollowersOperation.execute(args);
+            break;
+          }
+          case 'search_account_ids': {
+            const args = searchAccountIdsOperation.parameters.parse(
+              request.params.arguments
+            );
+            result = await searchAccountIdsOperation.execute(args);
+            break;
+          }
+          default:
+            throw new Error(`Unknown tool: ${request.params.name}`);
+        }
+
+        const duration = performance.now() - startTime;
+        console.log(
+          `[Tool Call Success] Tool: ${
+            request.params.name
+          } Duration: ${duration.toFixed(2)}ms`
+        );
+
+        // CRITICAL FIX: Return the actual tool result, not a wrapper
+        // The individual operations already return properly formatted CallToolResult
+        return result;
+      } catch (error) {
+        const duration = performance.now() - startTime;
+        console.error(
+          `[Tool Call Error] Tool: ${
+            request.params.name
+          } Duration: ${duration.toFixed(2)}ms`
+        );
+        console.error('Error details:', error);
+        console.error(
+          'Error stack:',
+          error instanceof Error ? error.stack : 'No stack trace'
+        );
+
+        // Return a properly formatted error response
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text: `Error executing ${request.params.name}: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            },
+          ],
+          isError: true,
+        };
+      }
+    }
+  );
+}
 
 async function runStdioServer() {
   debug('Starting MCP Server with stdio transport');
   const transport = new StdioServerTransport();
-  await server.connect(transport);
+  await createServer().connect(transport);
   debug('Server initialized and connected via stdio');
 }
 
@@ -380,8 +367,22 @@ async function runHttpServer() {
       );
 
       if (!sessionId) {
+        // Only an initialize request may open a session. Anything else
+        // without a session id is refused before a transport or Server exists.
+        if (!isInitializeRequest(req.body)) {
+          res.status(400).json({
+            jsonrpc: '2.0',
+            error: {
+              code: -32000,
+              message: 'Bad Request: no session id, and not an initialize request',
+            },
+            id: null,
+          });
+          return;
+        }
+
         console.log('[New Session Request] Initializing new session');
-        // New initialization request
+        const sessionServer = createServer();
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => randomUUID(),
           onsessioninitialized: (sessionId) => {
@@ -390,15 +391,28 @@ async function runHttpServer() {
             );
             transports[sessionId] = {
               transport,
+              server: sessionServer,
               lastActivity: Date.now(),
               createdAt: Date.now(),
             };
           },
         });
+        transport.onclose = () => {
+          if (transport.sessionId && transports[transport.sessionId]) {
+            delete transports[transport.sessionId];
+            void closeQuietly(sessionServer);
+          }
+        };
 
         try {
-          await server.connect(transport);
+          await sessionServer.connect(transport);
           await transport.handleRequest(req, res, req.body);
+          // The transport refused the request (for example 406 for a missing
+          // Accept header), so no session was created: release both.
+          if (!transport.sessionId || !transports[transport.sessionId]) {
+            await closeQuietly(transport);
+            await closeQuietly(sessionServer);
+          }
         } catch (error) {
           console.error(
             '[Session Init Error] Failed to initialize transport:',
@@ -411,15 +425,12 @@ async function runHttpServer() {
             }
           );
 
-          // Clean up the transport on initialization failure
-          try {
-            await transport.close();
-          } catch (closeError) {
-            console.error(
-              '[Session Init Error] Error closing failed transport:',
-              closeError
-            );
+          // Release the transport and this session's Server
+          if (transport.sessionId) {
+            await closeSession(transport.sessionId);
           }
+          await closeQuietly(transport);
+          await closeQuietly(sessionServer);
 
           if (!res.writableEnded) {
             res.status(500).json({
@@ -475,31 +486,8 @@ async function runHttpServer() {
           body: req.body,
         });
 
-        // Check if the error indicates a broken connection
-        const shouldReconnect =
-          error instanceof Error &&
-          (error.message.includes('connection') ||
-            error.message.includes('network') ||
-            error.message.includes('socket') ||
-            error.message.includes('transport'));
-
-        if (shouldReconnect) {
-          console.log(
-            '[Transport Recovery] Attempting to reconnect transport...'
-          );
-          try {
-            await handleTransportError(session.transport, error);
-            console.log(
-              '[Transport Recovery] Successfully recovered transport'
-            );
-          } catch (recoveryError) {
-            console.error(
-              '[Transport Recovery] Failed to recover transport:',
-              recoveryError
-            );
-            delete transports[sessionId]; // Remove failed session
-          }
-        }
+        // Drop the broken session; the client reinitializes on its next call
+        await closeSession(sessionId);
 
         if (!res.writableEnded) {
           res.status(500).json({
@@ -550,13 +538,15 @@ async function runHttpServer() {
   // SSE endpoint (keep for backward compatibility)
   app.get('/sse', async (req, res) => {
     const transport = new SSEServerTransport('/messages', res);
+    const sseServer = createServer();
     sseTransports[transport.sessionId] = transport;
 
     res.on('close', () => {
       delete sseTransports[transport.sessionId];
+      void closeQuietly(sseServer);
     });
 
-    await server.connect(transport);
+    await sseServer.connect(transport);
   });
 
   // SSE message endpoint (keep for backward compatibility)
@@ -573,13 +563,8 @@ async function runHttpServer() {
   // Handle session cleanup on DELETE
   app.delete('/mcp', async (req: Request, res: Response) => {
     const sessionId = req.headers['mcp-session-id'] as string;
-    if (sessionId && transports[sessionId]) {
-      const transport = transports[sessionId];
-      try {
-        await transport.transport.close();
-      } finally {
-        delete transports[sessionId];
-      }
+    if (sessionId) {
+      await closeSession(sessionId);
     }
     res.status(200).send('Session terminated');
   });
